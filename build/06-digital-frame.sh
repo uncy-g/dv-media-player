@@ -1,125 +1,95 @@
-cat > "${BIN_DIR}/dv-photos" <<'LAUNCHER_SCRIPT'
 #!/usr/bin/env bash
+#
+# 06-digital-frame.sh
+# Install a full-screen photo slideshow for a DV media player.
+#
+# Core DV media-player build component.
+# Run from the dv-media-player repository:
+#   sudo bash build/06-digital-frame.sh
+#
 set -Eeuo pipefail
 
-PHOTO_DIR="/opt/dv/share/photos"
-CONFIG_FILE="/opt/dv/etc/dv-media-player/digital-frame/digital-frame.conf"
+readonly PHOTO_DIR="/opt/dv/share/photos"
+readonly BIN_DIR="/opt/dv/bin"
+readonly CONFIG_DIR="/opt/dv/etc/dv-media-player/digital-frame"
+readonly CONFIG_FILE="${CONFIG_DIR}/digital-frame.conf"
+readonly SAMPLE_CONFIG="${CONFIG_DIR}/digital-frame-sample.conf"
+readonly APP_DIR="/opt/dv/share/applications"
+readonly LAUNCHER="/usr/local/bin/dv-photos"
 
-command -v feh >/dev/null 2>&1 || {
-    echo "feh is not installed. Run the digital-frame build script." >&2
-    exit 1
-}
-[[ -d "$PHOTO_DIR" ]] || {
-    echo "Photo directory does not exist: $PHOTO_DIR" >&2
-    exit 1
-}
+log() { printf '[digital-frame] %s\n' "$*"; }
+die() { printf '[digital-frame] ERROR: %s\n' "$*" >&2; exit 1; }
 
-# Defaults apply when no active config has been created.
+[[ "${EUID}" -eq 0 ]] || die "Run this script with sudo."
+
+PLAYER_USER="${SUDO_USER:-}"
+[[ -n "$PLAYER_USER" && "$PLAYER_USER" != "root" ]] || \
+    PLAYER_USER="$(logname 2>/dev/null || true)"
+[[ -n "$PLAYER_USER" && "$PLAYER_USER" != "root" ]] || \
+    die "Could not determine the desktop user. Run with sudo from the player account."
+
+id "$PLAYER_USER" >/dev/null 2>&1 || die "User does not exist: $PLAYER_USER"
+PLAYER_GROUP="$(id -gn "$PLAYER_USER")"
+PLAYER_HOME="$(getent passwd "$PLAYER_USER" | cut -d: -f6)"
+[[ -n "$PLAYER_HOME" && -d "$PLAYER_HOME" ]] || \
+    die "Could not determine home directory for $PLAYER_USER."
+
+log "Installing feh, xrandr and download utilities"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y feh x11-xserver-utils curl ca-certificates
+
+log "Creating photo, configuration and application directories"
+install -d -o "$PLAYER_USER" -g "$PLAYER_GROUP" -m 0755 "$PHOTO_DIR"
+install -d -m 0755 "$BIN_DIR" "$CONFIG_DIR" "$APP_DIR"
+
+# Create a sample only. The runtime uses defaults unless the operator
+# explicitly copies this file to digital-frame.conf and edits it.
+if [[ ! -e "$SAMPLE_CONFIG" ]]; then
+    cat > "$SAMPLE_CONFIG" <<'CONFIG'
+# DV digital photo frame configuration sample
+#
+# To use:
+#   cp digital-frame-sample.conf digital-frame.conf
+#
+# Set SCREEN to the exact monitor name from: xrandr --listmonitors
+# Leave empty to use feh's default display.
 SCREEN=""
+
+# Seconds between photos
 INTERVAL=30
+
+# Randomise slideshow order: true or false
 RANDOMIZE=true
-
-# Optional local config. The build creates only the sample file.
-if [[ -r "$CONFIG_FILE" ]]; then
-    # shellcheck disable=SC1090
-    source "$CONFIG_FILE"
+CONFIG
+    chmod 0644 "$SAMPLE_CONFIG"
+    log "Created sample configuration: $SAMPLE_CONFIG"
+else
+    log "Keeping existing sample configuration: $SAMPLE_CONFIG"
 fi
 
-SCREEN="${SCREEN:-}"
-INTERVAL="${INTERVAL:-30}"
-RANDOMIZE="${RANDOMIZE:-true}"
+# NASA Goddard Scientific Visualization Studio sample images.
+# Existing files are retained, so user photos are never overwritten.
+download_sample() {
+    local filename="$1"
+    local url="$2"
+    local destination="${PHOTO_DIR}/${filename}"
+    local temporary
 
-[[ "$INTERVAL" =~ ^[1-9][0-9]*$ ]] || {
-    echo "INTERVAL must be a positive integer in $CONFIG_FILE" >&2
-    exit 1
-}
-
-case "${RANDOMIZE,,}" in
-    true|yes|1) RANDOM_ARGS=(--randomize) ;;
-    false|no|0) RANDOM_ARGS=() ;;
-    *) echo "RANDOMIZE must be true or false in $CONFIG_FILE" >&2; exit 1 ;;
-esac
-
-PHOTO_FOUND="$(find "$PHOTO_DIR" -type f \
-    \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \
-       -o -iname '*.gif' -o -iname '*.bmp' -o -iname '*.webp' \) \
-    -print -quit)"
-[[ -n "$PHOTO_FOUND" ]] || {
-    echo "No photos found in $PHOTO_DIR" >&2
-    exit 1
-}
-
-SCREEN_ARGS=()
-if [[ -n "$SCREEN" ]]; then
-    command -v xrandr >/dev/null 2>&1 || {
-        echo "xrandr is required to select screen '$SCREEN'." >&2
-        exit 1
-    }
-
-    # feh requires a numeric Xinerama index; resolve the configured
-    # xrandr monitor name at runtime.
-    MONITOR_INDEX="$(xrandr --listmonitors | awk -v wanted="$SCREEN" '
-        NR > 1 {
-            index_field = $1
-            sub(/:$/, "", index_field)
-            name = $2
-            sub(/^[+*!]+/, "", name)
-            if (name == wanted) {
-                print index_field
-                exit
-            }
-        }
-    ')"
-
-    [[ -n "$MONITOR_INDEX" ]] || {
-        echo "Screen '$SCREEN' was not found in xrandr --listmonitors." >&2
-        echo "Available monitors:" >&2
-        xrandr --listmonitors >&2
-        exit 1
-    }
-    SCREEN_ARGS=(--xinerama-index "$MONITOR_INDEX")
-fi
-
-exec feh --fullscreen --auto-zoom --hide-pointer \
-    --slideshow-delay "$INTERVAL" \
-    "${RANDOM_ARGS[@]}" "${SCREEN_ARGS[@]}" \
-    --recursive "$PHOTO_DIR" "$@"
-LAUNCHER_SCRIPT
-chmod 0755 "${BIN_DIR}/dv-photos"
-ln -sfn "${BIN_DIR}/dv-photos" "$LAUNCHER"
-
-log "Creating desktop application entry"
-cat > "${APP_DIR}/dv-photos.desktop" <<EOF_DESKTOP
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Digital Photo Frame
-Comment=Display a full-screen photo slideshow
-Exec=${LAUNCHER}
-Icon=feh
-Terminal=false
-Categories=Graphics;Utility;
-StartupNotify=false
-EOF_DESKTOP
-chmod 0644 "${APP_DIR}/dv-photos.desktop"
-
-DESKTOP_DIR="${PLAYER_HOME}/Desktop"
-if [[ -d "$DESKTOP_DIR" ]]; then
-    install -o "$PLAYER_USER" -g "$PLAYER_GROUP" -m 0755 \
-        "${APP_DIR}/dv-photos.desktop" \
-        "${DESKTOP_DIR}/Digital Photo Frame.desktop"
-
-    if command -v gio >/dev/null 2>&1; then
-        runuser -u "$PLAYER_USER" -- gio set \
-            "${DESKTOP_DIR}/Digital Photo Frame.desktop" \
-            metadata::trusted true >/dev/null 2>&1 || true
+    if [[ -s "$destination" ]]; then
+        log "Keeping existing photo: $filename"
+        return
     fi
-fi
 
-log "Digital photo frame installed."
-log "Sample configuration: $SAMPLE_CONFIG"
-log "Active configuration is optional: $CONFIG_FILE"
-log "Defaults: SCREEN unset, INTERVAL=30, RANDOMIZE=true"
-log "Photo directory: $PHOTO_DIR"
-log "Launch with: dv-photos"
-log "This build does not enable automatic startup or change display blanking."
+    temporary="$(mktemp "${PHOTO_DIR}/.${filename}.XXXXXX")"
+    if curl --fail --location --silent --show-error \
+        --retry 3 --output "$temporary" "$url"; then
+        install -o "$PLAYER_USER" -g "$PLAYER_GROUP" -m 0644 \
+            "$temporary" "$destination"
+        rm -f "$temporary"
+        log "Downloaded $filename"
+    else
+        rm -f "$temporary"
+        die "Could not download sample image: $filename"
+    fi
+}
